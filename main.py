@@ -15,6 +15,8 @@ from aiogram.types import (
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -55,12 +57,16 @@ dp = Dispatcher()
 pool: asyncpg.Pool = None
 BOT_ID: int = 0
 
+BTN_EARN = "💰 Заработать"
+BTN_PROMO = "📣 Продвигать"
+BTN_PROFILE = "👤 Профиль"
+BTN_STATS = "📊 Статистика"
+
 
 class PromoStates(StatesGroup):
     waiting_channel = State()
     waiting_price = State()
     waiting_amount = State()
-    waiting_confirm = State()
 
 
 class AddSubsStates(StatesGroup):
@@ -76,15 +82,9 @@ class AdminStates(StatesGroup):
 # -------------------- БАЗА ДАННЫХ --------------------
 async def init_db():
     global pool, BOT_ID
-    pool = await asyncpg.create_pool(
-        DATABASE_URL,
-        min_size=1,
-        max_size=20,
-        command_timeout=30,
-    )
+    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=20, command_timeout=30)
     me = await bot.get_me()
     BOT_ID = me.id
-
     async with pool.acquire() as conn:
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -144,7 +144,6 @@ async def init_db():
                 UNIQUE(code, user_id)
             )
         """)
-        # Индексы для скорости
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_active ON tasks(active, stopped, price DESC)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_subs_user ON subscriptions(user_id)")
@@ -161,9 +160,7 @@ async def register_user(user_id: int, username: str, referrer_id=None):
                 user_id, username, referrer_id, datetime.utcnow(),
             )
         else:
-            await conn.execute(
-                "UPDATE users SET username = $1 WHERE user_id = $2", username, user_id
-            )
+            await conn.execute("UPDATE users SET username = $1 WHERE user_id = $2", username, user_id)
 
 
 async def mark_subscribed_and_reward(user_id: int):
@@ -177,9 +174,7 @@ async def mark_subscribed_and_reward(user_id: int):
                 "UPDATE users SET balance = balance + $1 WHERE user_id = $2",
                 REF_REWARD, row["referrer_id"],
             )
-            await conn.execute(
-                "UPDATE users SET ref_rewarded = TRUE WHERE user_id = $1", user_id
-            )
+            await conn.execute("UPDATE users SET ref_rewarded = TRUE WHERE user_id = $1", user_id)
 
 
 async def get_user_data(user_id: int):
@@ -226,7 +221,7 @@ async def get_bot_stats():
         return total_users, new_today, total_turnover
 
 
-# -------------------- ПРОВЕРКА ПОДПИСКИ / АДМИНОВ --------------------
+# -------------------- ПРОВЕРКИ --------------------
 async def check_channel_sub(channel: str, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id=channel, user_id=user_id)
@@ -244,6 +239,17 @@ async def check_bot_is_admin(channel: str) -> bool:
 
 
 # -------------------- КЛАВИАТУРЫ --------------------
+def main_reply_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_EARN), KeyboardButton(text=BTN_PROMO)],
+            [KeyboardButton(text=BTN_PROFILE), KeyboardButton(text=BTN_STATS)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Выберите действие...",
+    )
+
+
 def kb_welcome():
     b = InlineKeyboardBuilder()
     b.row(InlineKeyboardButton(text="📢 Подписаться на канал", url=CHANNEL_LINK))
@@ -251,21 +257,10 @@ def kb_welcome():
     return b.as_markup()
 
 
-def kb_main_menu():
-    b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="👤 Профиль", callback_data="profile"))
-    b.row(InlineKeyboardButton(text="📊 Статистика", callback_data="stats"))
-    b.row(InlineKeyboardButton(text="💰 Заработок", callback_data="earn"))
-    b.row(InlineKeyboardButton(text="📣 Продвижение", callback_data="promo"))
-    b.row(InlineKeyboardButton(text="📋 Мои задания", callback_data="my_tasks"))
-    return b.as_markup()
-
-
 def kb_profile():
     b = InlineKeyboardBuilder()
     b.row(InlineKeyboardButton(text="🎁 Ежедневный бонус", callback_data="daily_bonus"))
     b.row(InlineKeyboardButton(text="📋 Мои задания", callback_data="my_tasks"))
-    b.row(InlineKeyboardButton(text="⬅️ В главное меню", callback_data="main_menu"))
     return b.as_markup()
 
 
@@ -278,20 +273,12 @@ def kb_bonus_back():
 def kb_stats():
     b = InlineKeyboardBuilder()
     b.row(InlineKeyboardButton(text="💬 Чат Bustix", url=CHAT_LINK))
-    b.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu"))
     return b.as_markup()
 
 
-def kb_earn_back():
+def kb_earn_refresh():
     b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="🔄 Обновить", callback_data="earn"))
-    b.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu"))
-    return b.as_markup()
-
-
-def kb_promo_back():
-    b = InlineKeyboardBuilder()
-    b.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu"))
+    b.row(InlineKeyboardButton(text="🔄 Обновить", callback_data="earn_refresh"))
     return b.as_markup()
 
 
@@ -324,15 +311,22 @@ async def edit_photo_caption(callback: CallbackQuery, photo_path: str, text: str
         await send_photo_with_text(callback, photo_path, text, reply_markup)
 
 
-# -------------------- ХЕНДЛЕРЫ: СТАРТ --------------------
+# -------------------- СТАРТ --------------------
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
     username = message.from_user.username or message.from_user.first_name
 
-    referrer_id = None
+    # Промокод
     args = message.text.split()
+    if len(args) > 1 and args[1].startswith("promo_"):
+        code = args[1].split("promo_", 1)[1]
+        await register_user(user_id, username)
+        await activate_promo(message, user_id, code)
+        return
+
+    referrer_id = None
     if len(args) > 1 and args[1].startswith("ref_"):
         try:
             ref_id = int(args[1].split("_")[1])
@@ -353,32 +347,33 @@ async def cmd_start(message: types.Message, state: FSMContext):
     await send_photo_with_text(message, IMG_WELCOME, welcome_text, kb_welcome())
 
 
+async def activate_promo(message: types.Message, user_id: int, code: str):
+    async with pool.acquire() as conn:
+        promo = await conn.fetchrow("SELECT * FROM promos WHERE code = $1", code)
+        if not promo:
+            await message.answer("❌ Промокод не найден.")
+            return
+        used = await conn.fetchval("SELECT 1 FROM promo_uses WHERE code = $1 AND user_id = $2", code, user_id)
+        if used:
+            await message.answer("❌ Вы уже активировали этот промокод.")
+            return
+        if promo["max_uses"] is not None and promo["used_count"] >= promo["max_uses"]:
+            await message.answer("❌ Лимит активаций исчерпан.")
+            return
+        await conn.execute("INSERT INTO promo_uses (code, user_id) VALUES ($1, $2)", code, user_id)
+        await conn.execute("UPDATE promos SET used_count = used_count + 1 WHERE code = $1", code)
+        await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", promo["amount"], user_id)
+    await message.answer(f"🎉 Промокод активирован! Начислено <b>{promo['amount']} BustCoin</b>.")
+
+
 @dp.callback_query(F.data == "check_sub")
 async def process_check_sub(callback: CallbackQuery):
     is_sub = await check_channel_sub(CHANNEL_ID, callback.from_user.id)
     if not is_sub:
         await callback.answer("❌ Вы ещё не подписались на @bustix_news!", show_alert=True)
         return
-
     await mark_subscribed_and_reward(callback.from_user.id)
     await callback.answer("✅ Подписка подтверждена!")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-    menu_text = (
-        "🎉 <b>Добро пожаловать в Bustix!</b>\n\n"
-        "🚀 <b>Бот взаимных подписок | @bustixbot</b>\n\n"
-        "Выберите нужный раздел ниже:"
-    )
-    await send_photo_with_text(callback, IMG_MENU, menu_text, kb_main_menu())
-
-
-@dp.callback_query(F.data == "main_menu")
-async def process_main_menu(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
     try:
         await callback.message.delete()
     except Exception:
@@ -386,24 +381,31 @@ async def process_main_menu(callback: CallbackQuery, state: FSMContext):
     data = await get_user_data(callback.from_user.id)
     bal = data["balance"] if data else 0
     menu_text = (
-        "🏠 <b>Главное меню</b>\n\n"
+        "🎉 <b>Добро пожаловать в Bustix!</b>\n\n"
         f"💰 Ваш баланс: <code>{bal} BustCoin</code>\n\n"
         "🚀 <b>Бот взаимных подписок | @bustixbot</b>\n\n"
-        "Выберите действие:"
+        "Выберите действие на клавиатуре ниже 👇"
     )
-    await send_photo_with_text(callback, IMG_MENU, menu_text, kb_main_menu())
+    await send_photo_with_text(callback, IMG_MENU, menu_text, main_reply_keyboard())
 
 
 # -------------------- ПРОФИЛЬ --------------------
-@dp.callback_query(F.data == "profile")
-async def process_profile(callback: CallbackQuery, state: FSMContext):
+@dp.message(F.text == BTN_PROFILE)
+async def profile_message(message: types.Message, state: FSMContext):
     await state.clear()
+    await render_profile(message, message.from_user.id)
+
+
+@dp.callback_query(F.data == "profile")
+async def profile_callback(callback: CallbackQuery):
     await callback.answer()
-    user_id = callback.from_user.id
+    await render_profile(callback, callback.from_user.id)
+
+
+async def render_profile(target, user_id: int):
     data = await get_user_data(user_id)
     username = f"@{data['username']}" if data and data["username"] else "Без имени"
     balance = data["balance"] if data else 0
-
     ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
     profile_text = (
         "👤 <b>ВАШ ПРОФИЛЬ</b>\n"
@@ -416,10 +418,13 @@ async def process_profile(callback: CallbackQuery, state: FSMContext):
         "на баланс (начисляется после его подписки на канал).\n\n"
         "🚀 <i>Бот взаимных подписок | @bustixbot</i>"
     )
-    await edit_photo_caption(callback, IMG_PROFILE, profile_text, kb_profile())
+    if isinstance(target, CallbackQuery):
+        await edit_photo_caption(target, IMG_PROFILE, profile_text, kb_profile())
+    else:
+        await send_photo_with_text(target, IMG_PROFILE, profile_text, kb_profile())
 
 
-# -------------------- ЕЖЕДНЕВНЫЙ БОНУС --------------------
+# -------------------- БОНУС --------------------
 @dp.callback_query(F.data == "daily_bonus")
 async def process_daily_bonus(callback: CallbackQuery):
     success, time_left, new_balance = await claim_daily_bonus(callback.from_user.id)
@@ -446,9 +451,12 @@ async def process_daily_bonus(callback: CallbackQuery):
 
 
 # -------------------- СТАТИСТИКА --------------------
-@dp.callback_query(F.data == "stats")
-async def process_stats(callback: CallbackQuery):
-    await callback.answer()
+@dp.message(F.text == BTN_STATS)
+async def stats_message(message: types.Message):
+    await render_stats(message)
+
+
+async def render_stats(target):
     total_users, new_today, total_turnover = await get_bot_stats()
     stats_text = (
         "📊 <b>СТАТИСТИКА BUSTIX</b>\n"
@@ -459,16 +467,16 @@ async def process_stats(callback: CallbackQuery):
         "💬 <i>Общение и обмен опытом — в нашем чате Bustix:</i>\n"
         "🚀 <b>Бот взаимных подписок | @bustixbot</b>"
     )
-    await edit_photo_caption(callback, IMG_STATS, stats_text, kb_stats())
+    if isinstance(target, CallbackQuery):
+        await edit_photo_caption(target, IMG_STATS, stats_text, kb_stats())
+    else:
+        await send_photo_with_text(target, IMG_STATS, stats_text, kb_stats())
 
 
 # -------------------- ЗАРАБОТОК --------------------
-@dp.callback_query(F.data == "earn")
-async def process_earn(callback: CallbackQuery):
-    await callback.answer()
-    user_id = callback.from_user.id
+async def show_earn(target):
+    user_id = target.from_user.id
     now = datetime.utcnow()
-
     async with pool.acquire() as conn:
         tasks = await conn.fetch("""
             SELECT t.*, s.id AS sub_id, s.unsubscribed, s.resub_block_until
@@ -489,7 +497,10 @@ async def process_earn(callback: CallbackQuery):
             "━━━━━━━━━━━━━━━━━━\n\n"
             "😕 Сейчас нет доступных заданий. Заходите позже!"
         )
-        await edit_photo_caption(callback, IMG_EARN, text, kb_earn_back())
+        if isinstance(target, CallbackQuery):
+            await edit_photo_caption(target, IMG_EARN, text, kb_earn_refresh())
+        else:
+            await send_photo_with_text(target, IMG_EARN, text, kb_earn_refresh())
         return
 
     lines = [
@@ -508,10 +519,23 @@ async def process_earn(callback: CallbackQuery):
             InlineKeyboardButton(text="📢 Подписаться", url=t["channel_link"]),
             InlineKeyboardButton(text="✅ Проверить", callback_data=f"check_task_{t['id']}"),
         )
-    b.row(InlineKeyboardButton(text="🔄 Обновить", callback_data="earn"))
-    b.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu"))
+    b.row(InlineKeyboardButton(text="🔄 Обновить", callback_data="earn_refresh"))
 
-    await edit_photo_caption(callback, IMG_EARN, "\n".join(lines), b.as_markup())
+    if isinstance(target, CallbackQuery):
+        await edit_photo_caption(target, IMG_EARN, "\n".join(lines), b.as_markup())
+    else:
+        await send_photo_with_text(target, IMG_EARN, "\n".join(lines), b.as_markup())
+
+
+@dp.message(F.text == BTN_EARN)
+async def earn_message(message: types.Message):
+    await show_earn(message)
+
+
+@dp.callback_query(F.data == "earn_refresh")
+async def earn_refresh(callback: CallbackQuery):
+    await callback.answer("🔄 Обновлено")
+    await show_earn(callback)
 
 
 @dp.callback_query(F.data.startswith("check_task_"))
@@ -533,8 +557,7 @@ async def process_check_task(callback: CallbackQuery):
             return
 
         sub = await conn.fetchrow(
-            "SELECT * FROM subscriptions WHERE user_id = $1 AND task_id = $2",
-            user_id, task_id,
+            "SELECT * FROM subscriptions WHERE user_id = $1 AND task_id = $2", user_id, task_id
         )
 
         if sub and sub["unsubscribed"] and sub["resub_block_until"] and now < sub["resub_block_until"]:
@@ -548,49 +571,33 @@ async def process_check_task(callback: CallbackQuery):
         if not is_sub:
             if sub and sub["rewarded"] and not sub["unsubscribed"]:
                 if sub["hold_until"] and now < sub["hold_until"]:
-                    await conn.execute(
-                        "UPDATE users SET balance = balance - $1 WHERE user_id = $2",
-                        task["price"], user_id,
-                    )
+                    await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2", task["price"], user_id)
                     await conn.execute(
                         "UPDATE subscriptions SET unsubscribed = TRUE, resub_block_until = $1 WHERE id = $2",
                         now + timedelta(hours=RESUB_BLOCK_HOURS), sub["id"],
                     )
-                    await callback.answer(
-                        "❌ Вы отписались раньше 4 дней! Сумма списана. Подпишитесь обратно, чтобы вернуть баланс.",
-                        show_alert=True,
-                    )
+                    await callback.answer("❌ Вы отписались раньше 4 дней! Сумма списана.", show_alert=True)
                 else:
-                    await conn.execute(
-                        "UPDATE subscriptions SET unsubscribed = TRUE WHERE id = $1", sub["id"]
-                    )
+                    await conn.execute("UPDATE subscriptions SET unsubscribed = TRUE WHERE id = $1", sub["id"])
                     await callback.answer("❌ Вы не подписаны на канал.", show_alert=True)
             else:
                 await callback.answer("❌ Вы не подписаны на канал!", show_alert=True)
             return
 
-        # Подписан
         if sub:
             if sub["unsubscribed"]:
                 if sub["rewarded"]:
-                    await conn.execute(
-                        "UPDATE users SET balance = balance + $1 WHERE user_id = $2",
-                        task["price"], user_id,
-                    )
+                    await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", task["price"], user_id)
                 await conn.execute(
                     "UPDATE subscriptions SET unsubscribed = FALSE, resub_block_until = NULL, hold_until = $1 WHERE id = $2",
                     now + timedelta(days=HOLD_DAYS), sub["id"],
                 )
-                await conn.execute(
-                    "UPDATE tasks SET done_count = done_count + 1 WHERE id = $1 AND done_count < total_count",
-                    task_id,
-                )
-                await callback.answer("✅ Вы снова подписаны! Бонус возвращён, проверка перезапущена.", show_alert=True)
+                await conn.execute("UPDATE tasks SET done_count = done_count + 1 WHERE id = $1 AND done_count < total_count", task_id)
+                await callback.answer("✅ Вы снова подписаны! Бонус возвращён.", show_alert=True)
             else:
                 await callback.answer("✅ Вы уже подписаны!", show_alert=True)
             return
 
-        # Новая подписка
         row = await conn.fetchrow("""
             UPDATE tasks SET done_count = done_count + 1
             WHERE id = $1 AND done_count < total_count AND active = TRUE AND stopped = FALSE
@@ -605,21 +612,17 @@ async def process_check_task(callback: CallbackQuery):
             user_id, task_id, now, now + timedelta(days=HOLD_DAYS),
         )
         await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", task["price"], user_id)
-
         if row["done_count"] >= row["total_count"]:
             await conn.execute("UPDATE tasks SET active = FALSE WHERE id = $1", task_id)
 
         await callback.answer(f"✅ Подписка подтверждена! Начислено {task['price']} BustCoin.", show_alert=True)
 
-    await process_earn(callback)
+    await show_earn(callback)
 
 
-# -------------------- МОИ ЗАДАНИЯ --------------------
-@dp.callback_query(F.data == "my_tasks")
-async def process_my_tasks(callback: CallbackQuery):
-    await callback.answer()
-    user_id = callback.from_user.id
-
+# -------------------- МОИ ЗАДАНИЯ (ТОЛЬКО ИЗ ПРОФИЛЯ) --------------------
+async def show_my_tasks(target):
+    user_id = target.from_user.id
     async with pool.acquire() as conn:
         tasks = await conn.fetch(
             "SELECT * FROM tasks WHERE owner_id = $1 AND active = TRUE ORDER BY id DESC", user_id
@@ -627,7 +630,10 @@ async def process_my_tasks(callback: CallbackQuery):
 
     if not tasks:
         text = "📋 <b>МОИ ЗАДАНИЯ</b>\n━━━━━━━━━━━━━━━━━━\n\n😕 У вас пока нет активных заданий."
-        await edit_photo_caption(callback, IMG_PROMO, text, kb_my_tasks_back())
+        if isinstance(target, CallbackQuery):
+            await edit_photo_caption(target, IMG_PROMO, text, kb_my_tasks_back())
+        else:
+            await send_photo_with_text(target, IMG_PROMO, text, kb_my_tasks_back())
         return
 
     lines = ["📋 <b>МОИ ЗАДАНИЯ</b>", "━━━━━━━━━━━━━━━━━━", ""]
@@ -635,7 +641,8 @@ async def process_my_tasks(callback: CallbackQuery):
     for t in tasks:
         is_admin = await check_bot_is_admin(t["channel"])
         if not is_admin:
-            await pool.acquire().execute("UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", t["id"])
+            async with pool.acquire() as conn:
+                await conn.execute("UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", t["id"])
             status = "⚠️ Бот не админ"
         else:
             status = "⏸ Остановлено" if t["stopped"] else "▶️ Активно"
@@ -646,23 +653,30 @@ async def process_my_tasks(callback: CallbackQuery):
         b.row(InlineKeyboardButton(text=f"⚙️ Управление {t['channel']}", callback_data=f"manage_task_{t['id']}"))
     b.row(InlineKeyboardButton(text="⬅️ Назад в профиль", callback_data="profile"))
 
-    await edit_photo_caption(callback, IMG_PROMO, "\n".join(lines), b.as_markup())
+    if isinstance(target, CallbackQuery):
+        await edit_photo_caption(target, IMG_PROMO, "\n".join(lines), b.as_markup())
+    else:
+        await send_photo_with_text(target, IMG_PROMO, "\n".join(lines), b.as_markup())
+
+
+@dp.callback_query(F.data == "my_tasks")
+async def my_tasks_callback(callback: CallbackQuery):
+    await callback.answer()
+    await show_my_tasks(callback)
 
 
 @dp.callback_query(F.data.startswith("manage_task_"))
 async def process_manage_task(callback: CallbackQuery):
     task_id = int(callback.data.split("_")[-1])
     user_id = callback.from_user.id
-
     async with pool.acquire() as conn:
         task = await conn.fetchrow("SELECT * FROM tasks WHERE id = $1 AND owner_id = $2", task_id, user_id)
-        if not task:
-            await callback.answer("Задание не найдено.", show_alert=True)
-            return
+    if not task:
+        await callback.answer("Задание не найдено.", show_alert=True)
+        return
 
     is_admin = await check_bot_is_admin(task["channel"])
     admin_status = "✅ Бот админ" if is_admin else "⚠️ Бот не админ"
-
     text = (
         f"⚙️ <b>УПРАВЛЕНИЕ ЗАДАНИЕМ</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
@@ -683,7 +697,7 @@ async def process_manage_task(callback: CallbackQuery):
         b.row(InlineKeyboardButton(text="⏸ Остановить", callback_data=f"stop_task_{task_id}"))
     b.row(InlineKeyboardButton(text="➕ Добавить подписчиков", callback_data=f"add_subs_{task_id}"))
     b.row(InlineKeyboardButton(text="🗑 Удалить задание", callback_data=f"delete_task_{task_id}"))
-    b.row(InlineKeyboardButton(text="⬅️ К моим заданиям", callback_data="my_tasks"))
+    b.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="my_tasks"))
 
     await edit_photo_caption(callback, IMG_PROMO, text, b.as_markup())
 
@@ -707,10 +721,7 @@ async def process_resume_task(callback: CallbackQuery):
             return
         is_admin = await check_bot_is_admin(task["channel"])
         if not is_admin:
-            await callback.answer(
-                "❌ Бот не админ канала! Верните бота в админы и нажмите продолжить.",
-                show_alert=True,
-            )
+            await callback.answer("❌ Бот не админ канала! Верните бота в админы.", show_alert=True)
             return
         await conn.execute("UPDATE tasks SET stopped = FALSE, bot_admin_ok = TRUE WHERE id = $1", task_id)
     await callback.answer("▶️ Задание возобновлено.")
@@ -730,8 +741,8 @@ async def process_delete_task(callback: CallbackQuery):
         refund = int(remaining * task["price"] * REFUND_PERCENT / 100)
         await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", refund, user_id)
         await conn.execute("DELETE FROM tasks WHERE id = $1", task_id)
-    await callback.answer(f"🗑 Задание удалено. Возвращено {refund} BustCoin (80%).", show_alert=True)
-    await process_my_tasks(callback)
+    await callback.answer(f"🗑 Удалено. Возвращено {refund} BustCoin (80%).", show_alert=True)
+    await show_my_tasks(callback)
 
 
 @dp.callback_query(F.data.startswith("add_subs_"))
@@ -797,26 +808,22 @@ async def process_add_subs_amount(message: types.Message, state: FSMContext):
 
 
 # -------------------- ПРОДВИЖЕНИЕ --------------------
-@dp.callback_query(F.data == "promo")
-async def process_promo(callback: CallbackQuery, state: FSMContext):
+@dp.message(F.text == BTN_PROMO)
+async def promo_message(message: types.Message, state: FSMContext):
     await state.clear()
-    await callback.answer()
-    user_id = callback.from_user.id
+    user_id = message.from_user.id
     async with pool.acquire() as conn:
-        cnt = await conn.fetchval(
-            "SELECT COUNT(*) FROM tasks WHERE owner_id = $1 AND active = TRUE", user_id
-        )
+        cnt = await conn.fetchval("SELECT COUNT(*) FROM tasks WHERE owner_id = $1 AND active = TRUE", user_id)
     if cnt >= MAX_ACTIVE_TASKS:
-        await callback.answer(f"❌ У вас уже {MAX_ACTIVE_TASKS} активных заданий (максимум).", show_alert=True)
+        await message.answer(f"❌ У вас уже {MAX_ACTIVE_TASKS} активных заданий (максимум).")
         return
-
     text = (
         "📣 <b>ПРОДВИЖЕНИЕ</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "Чтобы создать задание, добавьте бота <b>@bustixbot</b> в администраторы вашего канала или группы.\n\n"
         "После добавления отправьте <b>@username</b> или ссылку на канал/группу."
     )
-    await edit_photo_caption(callback, IMG_PROMO, text, kb_promo_back())
+    await send_photo_with_text(message, IMG_PROMO, text)
     await state.set_state(PromoStates.waiting_channel)
 
 
@@ -838,18 +845,19 @@ async def promo_channel(message: types.Message, state: FSMContext):
 
     is_admin = await check_bot_is_admin(channel)
     if not is_admin:
-        await message.answer(
-            f"❌ Бот не админ в {channel}. Добавьте @bustixbot в администраторы."
-        )
+        await message.answer(f"❌ Бот не админ в {channel}. Добавьте @bustixbot в администраторы.")
         return
 
-    await state.update_data(channel=channel, prompt_msg_id=message.message_id)
-    await state.set_state(PromoStates.waiting_price)
-    sent = await message.answer(
+    prompt = await message.answer(
         f"✅ Канал <b>{channel}</b> подтверждён!\n\n"
         f"💰 Введите цену за 1 подписчика ({MIN_PRICE}–{MAX_PRICE} BustCoin):"
     )
-    await state.update_data(prompt_msg_id=sent.message_id)
+    await state.update_data(channel=channel, prompt_msg_id=prompt.message_id)
+    await state.set_state(PromoStates.waiting_price)
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
 
 @dp.message(PromoStates.waiting_price)
@@ -870,9 +878,7 @@ async def promo_price(message: types.Message, state: FSMContext):
         user = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", user_id)
     available = user["balance"] // price
     if available < MIN_ORDER:
-        await message.answer(
-            f"❌ Недостаточно средств. Доступно {available}, минимум {MIN_ORDER}."
-        )
+        await message.answer(f"❌ Недостаточно средств. Доступно {available}, минимум {MIN_ORDER}.")
         return
 
     for mid in (prev_prompt, message.message_id):
@@ -882,14 +888,13 @@ async def promo_price(message: types.Message, state: FSMContext):
             except Exception:
                 pass
 
-    await state.update_data(price=price)
-    await state.set_state(PromoStates.waiting_amount)
     sent = await message.answer(
         f"💰 Цена: <b>{price} BustCoin</b> за 1.\n"
         f"👥 Доступно на баланс: <b>{available}</b>\n\n"
         f"Введите количество подписчиков (минимум {MIN_ORDER}):"
     )
-    await state.update_data(prompt_msg_id=sent.message_id)
+    await state.update_data(price=price, prompt_msg_id=sent.message_id)
+    await state.set_state(PromoStates.waiting_amount)
 
 
 @dp.message(PromoStates.waiting_amount)
@@ -924,7 +929,7 @@ async def promo_amount(message: types.Message, state: FSMContext):
                 pass
 
     await state.update_data(amount=amount, cost=cost)
-    await state.set_state(PromoStates.waiting_confirm)
+    await state.set_state(None)
 
     b = InlineKeyboardBuilder()
     b.row(
@@ -951,8 +956,7 @@ async def promo_cancel(callback: CallbackQuery, state: FSMContext):
         await callback.message.delete()
     except Exception:
         pass
-    menu_text = "🏠 <b>Главное меню</b>\n\n🚀 <b>Бот взаимных подписок | @bustixbot</b>\n\nВыберите действие:"
-    await send_photo_with_text(callback, IMG_MENU, menu_text, kb_main_menu())
+    await callback.message.answer("❌ Создание задания отменено. Выберите действие 👇", reply_markup=main_reply_keyboard())
 
 
 @dp.callback_query(F.data == "promo_confirm")
@@ -986,8 +990,11 @@ async def promo_confirm(callback: CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await callback.answer("✅ Задание создано!")
-    menu_text = "🏠 <b>Главное меню</b>\n\n🚀 <b>Бот взаимных подписок | @bustixbot</b>\n\nВыберите действие:"
-    await send_photo_with_text(callback, IMG_MENU, menu_text, kb_main_menu())
+    await callback.message.answer(
+        f"✅ Задание на канал <b>{channel}</b> создано!\n"
+        f"👥 Количество: <b>{amount}</b>\n💰 Списано: <b>{cost} BustCoin</b>",
+        reply_markup=main_reply_keyboard(),
+    )
 
 
 # -------------------- АДМИН-ПАНЕЛЬ --------------------
@@ -999,7 +1006,6 @@ async def cmd_admin(message: types.Message, state: FSMContext):
     b = InlineKeyboardBuilder()
     b.row(InlineKeyboardButton(text="📢 Рассылка", callback_data="admin_broadcast"))
     b.row(InlineKeyboardButton(text="🎟 Создать промокод", callback_data="admin_promo_create"))
-    b.row(InlineKeyboardButton(text="📊 Статистика", callback_data="stats"))
     await message.answer("🛠 <b>АДМИН-ПАНЕЛЬ</b>\n\nВыберите действие:", reply_markup=b.as_markup())
 
 
@@ -1020,8 +1026,7 @@ async def admin_broadcast_send(message: types.Message, state: FSMContext):
     await state.clear()
     async with pool.acquire() as conn:
         users = await conn.fetch("SELECT user_id FROM users")
-    sent = 0
-    failed = 0
+    sent = failed = 0
     for u in users:
         try:
             await bot.send_message(u["user_id"], text)
@@ -1067,7 +1072,6 @@ async def admin_promo_limit(message: types.Message, state: FSMContext):
     amount = data["amount"]
     max_uses = None if limit <= 0 else limit
     code = f"BUSTIX{int(datetime.utcnow().timestamp())}"[-10:].upper()
-
     async with pool.acquire() as conn:
         await conn.execute(
             "INSERT INTO promos (code, amount, max_uses) VALUES ($1, $2, $3)",
@@ -1085,76 +1089,29 @@ async def admin_promo_limit(message: types.Message, state: FSMContext):
     )
 
 
-@dp.message(CommandStart())
-async def cmd_start_with_promo(message: types.Message, state: FSMContext):
-    pass  # уже обработан выше; это запасной вариант
-
-
-# Обработка промокода в /start — переопределяем (перехват до основного start)
-@dp.message(F.text.startswith("/start promo_"))
-async def cmd_start_promo(message: types.Message, state: FSMContext):
-    await state.clear()
-    user_id = message.from_user.id
-    username = message.from_user.username or message.from_user.first_name
-    await register_user(user_id, username)
-
-    code = message.text.split("promo_", 1)[1].strip()
-    async with pool.acquire() as conn:
-        promo = await conn.fetchrow("SELECT * FROM promos WHERE code = $1", code)
-        if not promo:
-            await message.answer("❌ Промокод не найден.")
-            return
-        used = await conn.fetchval(
-            "SELECT 1 FROM promo_uses WHERE code = $1 AND user_id = $2", code, user_id
-        )
-        if used:
-            await message.answer("❌ Вы уже активировали этот промокод.")
-            return
-        if promo["max_uses"] is not None and promo["used_count"] >= promo["max_uses"]:
-            await message.answer("❌ Лимит активаций промокода исчерпан.")
-            return
-        await conn.execute(
-            "INSERT INTO promo_uses (code, user_id) VALUES ($1, $2)", code, user_id
-        )
-        await conn.execute("UPDATE promos SET used_count = used_count + 1 WHERE code = $1", code)
-        await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", promo["amount"], user_id)
-
-    await message.answer(
-        f"🎉 Промокод активирован! Начислено <b>{promo['amount']} BustCoin</b> на баланс."
-    )
-
-
-# -------------------- ФОНОВАЯ ПРОВЕРКА ЗАДАНИЙ --------------------
+# -------------------- ФОНОВАЯ ПРОВЕРКА --------------------
 async def background_task_checker():
     while True:
         try:
             async with pool.acquire() as conn:
-                tasks = await conn.fetch(
-                    "SELECT * FROM tasks WHERE active = TRUE AND stopped = FALSE"
-                )
-            # Параллельная проверка админов
-            checks = await asyncio.gather(
-                *[check_bot_is_admin(t["channel"]) for t in tasks]
-            )
+                tasks = await conn.fetch("SELECT * FROM tasks WHERE active = TRUE AND stopped = FALSE")
+            checks = await asyncio.gather(*[check_bot_is_admin(t["channel"]) for t in tasks])
             for t, ok in zip(tasks, checks):
                 if not ok:
                     async with pool.acquire() as conn:
                         await conn.execute(
-                            "UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1",
-                            t["id"],
+                            "UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", t["id"]
                         )
-                    link = t["channel_link"]
                     try:
                         await bot.send_message(
                             t["owner_id"],
                             f"⚠️ <b>ВЫ УДАЛИЛИ БОТА ИЗ АДМИНОВ</b>\n\n"
-                            f"Канал: {link}\n"
+                            f"Канал: {t['channel_link']}\n"
                             "Верните @bustixbot в администраторы и нажмите «Продолжить» в профиле → «Мои задания».",
                         )
                     except Exception:
                         pass
 
-            # Проверка отписок исполнителей
             async with pool.acquire() as conn:
                 subs = await conn.fetch("""
                     SELECT s.*, t.channel, t.price
