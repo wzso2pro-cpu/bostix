@@ -82,7 +82,13 @@ class AdminStates(StatesGroup):
 # -------------------- БАЗА ДАННЫХ --------------------
 async def init_db():
     global pool, BOT_ID
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=20, command_timeout=30)
+    pool = await asyncpg.create_pool(
+        DATABASE_URL,
+        min_size=2,
+        max_size=30,
+        command_timeout=30,
+        max_inactive_connection_lifetime=60,
+    )
     me = await bot.get_me()
     BOT_ID = me.id
     async with pool.acquire() as conn:
@@ -144,7 +150,7 @@ async def init_db():
                 UNIQUE(code, user_id)
             )
         """)
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_active ON tasks(active, stopped, price DESC)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_active ON tasks(active, stopped, bot_admin_ok, price DESC)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_subs_user ON subscriptions(user_id)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_subs_task ON subscriptions(task_id)")
@@ -234,6 +240,32 @@ async def check_bot_is_admin(channel: str) -> bool:
         return member.status == "administrator"
     except Exception:
         return False
+
+
+async def validate_active_tasks_admins():
+    """Проверка админов — вызывается только в фоне и при управлении заданием."""
+    async with pool.acquire() as conn:
+        tasks = await conn.fetch(
+            "SELECT id, owner_id, channel, channel_link FROM tasks WHERE active = TRUE AND stopped = FALSE AND bot_admin_ok = TRUE"
+        )
+    if not tasks:
+        return
+    checks = await asyncio.gather(*[check_bot_is_admin(t["channel"]) for t in tasks])
+    for t, ok in zip(tasks, checks):
+        if not ok:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", t["id"]
+                )
+            try:
+                await bot.send_message(
+                    t["owner_id"],
+                    f"⚠️ <b>ВЫ УДАЛИЛИ БОТА ИЗ АДМИНОВ</b>\n\n"
+                    f"Канал: {t['channel_link']}\n"
+                    "Верните @bustixbot в администраторы и нажмите «Продолжить» в профиле → «Мои задания».",
+                )
+            except Exception:
+                pass
 
 
 # -------------------- КЛАВИАТУРЫ --------------------
@@ -476,7 +508,8 @@ async def show_earn(target):
     now = datetime.utcnow()
     async with pool.acquire() as conn:
         tasks = await conn.fetch("""
-            SELECT t.*, s.id AS sub_id, s.unsubscribed, s.resub_block_until
+            SELECT t.id, t.channel, t.channel_link, t.price,
+                   s.unsubscribed, s.resub_block_until
             FROM tasks t
             LEFT JOIN subscriptions s ON s.task_id = t.id AND s.user_id = $1
             WHERE t.active = TRUE AND t.stopped = FALSE AND t.bot_admin_ok = TRUE
@@ -507,11 +540,9 @@ async def show_earn(target):
         "💡 <i>Зарабатывай BustCoin подписываясь на каналы пользователей!</i>",
         "",
     ]
-    for t in tasks:
-        lines.append(f"📢 <b>{t['channel']}</b> — <code>{t['price']} BustCoin</code>")
-
     b = InlineKeyboardBuilder()
     for t in tasks:
+        lines.append(f"📢 <b>{t['channel']}</b> — <code>{t['price']} BustCoin</code>")
         b.row(
             InlineKeyboardButton(text="📢 Подписаться", url=t["channel_link"]),
             InlineKeyboardButton(text="✅ Проверить", callback_data=f"check_task_{t['id']}"),
@@ -636,13 +667,12 @@ async def show_my_tasks(target):
     lines = ["📋 <b>МОИ ЗАДАНИЯ</b>", "━━━━━━━━━━━━━━━━━━", ""]
     b = InlineKeyboardBuilder()
     for t in tasks:
-        is_admin = await check_bot_is_admin(t["channel"])
-        if not is_admin:
-            async with pool.acquire() as conn:
-                await conn.execute("UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", t["id"])
+        if not t["bot_admin_ok"]:
             status = "⚠️ Бот не админ"
+        elif t["stopped"]:
+            status = "⏸ Остановлено"
         else:
-            status = "⏸ Остановлено" if t["stopped"] else "▶️ Активно"
+            status = "▶️ Активно"
         lines.append(
             f"📢 <b>{t['channel']}</b>\n"
             f"   💰 Цена: {t['price']} | 👥 {t['done_count']}/{t['total_count']} | {status}\n"
@@ -672,7 +702,18 @@ async def process_manage_task(callback: CallbackQuery):
         await callback.answer("Задание не найдено.", show_alert=True)
         return
 
-    is_admin = await check_bot_is_admin(task["channel"])
+    # Проверку админа делаем только если задача не помечена как «бот не админ»
+    if task["bot_admin_ok"]:
+        is_admin = await check_bot_is_admin(task["channel"])
+        if not is_admin:
+            async with pool.acquire() as conn:
+                await conn.execute("UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", task_id)
+            task = dict(task)
+            task["stopped"] = True
+            task["bot_admin_ok"] = False
+    else:
+        is_admin = False
+
     admin_status = "✅ Бот админ" if is_admin else "⚠️ Бот не админ"
     text = (
         f"⚙️ <b>УПРАВЛЕНИЕ ЗАДАНИЕМ</b>\n"
@@ -1090,24 +1131,7 @@ async def admin_promo_limit(message: types.Message, state: FSMContext):
 async def background_task_checker():
     while True:
         try:
-            async with pool.acquire() as conn:
-                tasks = await conn.fetch("SELECT * FROM tasks WHERE active = TRUE AND stopped = FALSE")
-            checks = await asyncio.gather(*[check_bot_is_admin(t["channel"]) for t in tasks])
-            for t, ok in zip(tasks, checks):
-                if not ok:
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE tasks SET stopped = TRUE, bot_admin_ok = FALSE WHERE id = $1", t["id"]
-                        )
-                    try:
-                        await bot.send_message(
-                            t["owner_id"],
-                            f"⚠️ <b>ВЫ УДАЛИЛИ БОТА ИЗ АДМИНОВ</b>\n\n"
-                            f"Канал: {t['channel_link']}\n"
-                            "Верните @bustixbot в администраторы и нажмите «Продолжить» в профиле → «Мои задания».",
-                        )
-                    except Exception:
-                        pass
+            await validate_active_tasks_admins()
 
             async with pool.acquire() as conn:
                 subs = await conn.fetch("""
