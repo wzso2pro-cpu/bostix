@@ -210,15 +210,13 @@ async def claim_daily_bonus(user_id: int):
 
 async def get_bot_stats():
     async with pool.acquire() as conn:
-        total_users, new_today, total_turnover = await asyncio.gather(
-            conn.fetchval("SELECT COUNT(*) FROM users"),
-            conn.fetchval(
-                "SELECT COUNT(*) FROM users WHERE created_at >= $1",
-                datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0),
-            ),
-            conn.fetchval("SELECT COALESCE(SUM(balance), 0) FROM users"),
-        )
-        return total_users, new_today, total_turnover
+        row = await conn.fetchrow("""
+            SELECT
+                (SELECT COUNT(*) FROM users) AS total_users,
+                (SELECT COUNT(*) FROM users WHERE created_at >= $1) AS new_today,
+                (SELECT COALESCE(SUM(balance), 0) FROM users) AS total_turnover
+        """, datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0))
+        return row["total_users"], row["new_today"], row["total_turnover"]
 
 
 # -------------------- ПРОВЕРКИ --------------------
@@ -318,7 +316,6 @@ async def cmd_start(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     username = message.from_user.username or message.from_user.first_name
 
-    # Промокод
     args = message.text.split()
     if len(args) > 1 and args[1].startswith("promo_"):
         code = args[1].split("promo_", 1)[1]
